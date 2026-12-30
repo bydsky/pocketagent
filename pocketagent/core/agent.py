@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from typing import AsyncIterator, Sequence
 
@@ -36,6 +37,22 @@ class AgentSession(ABC):
     def current_session_id(self) -> str | None:
         """Agent-managed session id for conversation continuity, if known."""
         return None
+
+    # Whether this backend can emit a turn nobody sent a message for -- e.g.
+    # claude_code's persistent process waking itself when a background
+    # subagent/task finishes. Engine only watches sessions that set this, and
+    # relies on has_buffered_output()/wait_for_output() below to deliver such
+    # output promptly instead of leaving it to be mistaken for the reply to
+    # the *next* inbound message.
+    may_emit_unsolicited: bool = False
+
+    def has_buffered_output(self) -> bool:
+        """True if events are already waiting that no current turn is reading."""
+        return False
+
+    async def wait_for_output(self) -> None:
+        """Return once has_buffered_output() is (or may be) true. Default: never."""
+        await asyncio.Event().wait()
 
 
 class Agent(ABC):

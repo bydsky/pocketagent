@@ -366,6 +366,7 @@ class ClaudeCodeSession(AgentSession):
         self._model: str = ""
         self._dead = False
         self._queue: asyncio.Queue[Event] = asyncio.Queue()
+        self._output_ready = asyncio.Event()
         self._reader_task = asyncio.create_task(self._read_loop())
 
     @property
@@ -388,12 +389,29 @@ class ClaudeCodeSession(AgentSession):
         self._process.stdin.write(line.encode("utf-8"))
         await self._process.stdin.drain()
 
+    # Claude Code can start a turn on its own (a background subagent or Bash
+    # task finishing re-invokes the model), so stdout isn't strictly one
+    # turn per send() -- see AgentSession.may_emit_unsolicited.
+    may_emit_unsolicited = True
+
+    def has_buffered_output(self) -> bool:
+        return not self._queue.empty()
+
+    async def wait_for_output(self) -> None:
+        while self._queue.empty():
+            self._output_ready.clear()
+            await self._output_ready.wait()
+
     async def events(self) -> AsyncIterator[Event]:
         while True:
             event = await self._queue.get()
             yield event
             if event.done:
                 return
+
+    async def _put(self, event: Event) -> None:
+        await self._queue.put(event)
+        self._output_ready.set()
 
     async def _read_loop(self) -> None:
         assert self._process.stdout is not None
@@ -431,7 +449,7 @@ class ClaudeCodeSession(AgentSession):
                                 event.rate_limit_7d_pct,
                                 event.rate_limit_7d_reset_in,
                             ) = await self._fetch_rate_limits()
-                    await self._queue.put(event)
+                    await self._put(event)
         except asyncio.CancelledError:
             return
         except Exception:
@@ -445,7 +463,7 @@ class ClaudeCodeSession(AgentSession):
             self._dead = True
             if self._process.returncode is None:
                 self._process.terminate()
-            await self._queue.put(
+            await self._put(
                 Event(
                     type=EventType.ERROR,
                     error="agent session hit an internal error and was reset -- please retry",
@@ -454,7 +472,7 @@ class ClaudeCodeSession(AgentSession):
             )
             return
         if self._process.returncode is None:
-            await self._queue.put(
+            await self._put(
                 Event(type=EventType.ERROR, error="agent process ended unexpectedly", done=True)
             )
 

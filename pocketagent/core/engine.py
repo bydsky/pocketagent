@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
 from .bilingual import clean_reply
-from .agent import Agent
+from .agent import Agent, AgentSession
 from .commands import CommandRegistry, CustomCommand
 from .file_requests import FileRequestError, extract_file_requests, resolve_outbound_file, send_file_instructions
 from .platform import Platform
@@ -106,6 +107,12 @@ class Engine:
         # (non-persisted) AgentSessions.
         self._rate_limit_timers: dict[str, OneShotScheduler] = {}
         self._rate_limit_backlog: dict[str, list[tuple[Platform, Message]]] = {}
+        # Unsolicited-turn delivery (see AgentSession.may_emit_unsolicited):
+        # the last inbound message per session_key says where a self-started
+        # turn's output should be posted, and _output_watchers holds one
+        # background task per live session waiting for such output.
+        self._last_inbound: dict[str, tuple[Platform, Message, ResolvedRoute]] = {}
+        self._output_watchers: dict[str, tuple[AgentSession, asyncio.Task]] = {}
 
     async def on_message(self, platform: Platform, msg: Message) -> None:
         try:
@@ -229,45 +236,148 @@ class Engine:
                 platform_system_prompt,
                 route.show_footer,
             )
+            # Anything already buffered is a turn the agent started on its own
+            # (e.g. a background task finished) that the watcher hasn't posted
+            # yet. Consuming it here first keeps it from being taken as this
+            # message's reply -- which would shift every later reply by one.
+            await self._drain_unsolicited(session, platform, msg, route)
             prompt = msg.content
             if msg.quoted_content:
                 prompt = f"> {msg.quoted_content}\n\n{msg.content}"
             await session.send(prompt, msg.images, msg.files)
+            await self._consume_turn(session, platform, msg, route)
 
-            text_parts: list[str] = []
-            async for event in session.events():
-                if event.session_id:
-                    self.session_store.set_resume_id(msg.session_key, event.session_id)
-                if event.type == EventType.TEXT:
-                    text_parts.append(event.content)
-                if event.done:
-                    if event.type == EventType.ERROR:
-                        error_text = event.error or "agent reported an error"
-                        if event.rate_limit_retry_at is not None:
-                            self._mark_rate_limited(route.agent_name, event.rate_limit_retry_at)
+        self._last_inbound[msg.session_key] = (platform, msg, route)
+        self._ensure_output_watcher(msg.session_key, session)
+
+    async def _consume_turn(
+        self,
+        session: AgentSession,
+        platform: Platform,
+        msg: Message,
+        route: ResolvedRoute,
+        unsolicited: bool = False,
+    ) -> None:
+        """Read one turn's events up to its done event and deliver the result.
+
+        unsolicited=True means nobody sent this turn a message (see
+        _drain_unsolicited): it's posted with platform.send rather than as a
+        reply to `msg` (which is merely the last inbound message, used for
+        routing), and a usage-limit error isn't queued for retry since there
+        is no prompt of ours to replay.
+        """
+
+        deliver = platform.send if unsolicited else platform.reply
+        text_parts: list[str] = []
+        async for event in session.events():
+            if event.session_id:
+                self.session_store.set_resume_id(msg.session_key, event.session_id)
+            if event.type == EventType.TEXT:
+                text_parts.append(event.content)
+            if event.done:
+                if event.type == EventType.ERROR:
+                    error_text = event.error or "agent reported an error"
+                    if event.rate_limit_retry_at is not None:
+                        self._mark_rate_limited(route.agent_name, event.rate_limit_retry_at)
+                        if not unsolicited:
                             await self._queue_for_retry(
                                 route.agent_name, platform, msg, event.rate_limit_retry_at
                             )
                             return
-                        await platform.reply(msg.reply_ctx, f"Error: {error_text}")
-                        return
-                    # Each TEXT event is a whole assistant message (the text before or
-                    # between tool calls), and none ends with a newline. Gluing them with
-                    # "" put one message's last line (often a bilingual translation) and
-                    # the next message's first line on a single mixed line, which then
-                    # was quoted wrongly or not at all.
-                    final_text = clean_reply("\n\n".join(text_parts) or event.content)
-                    final_text = self._apply_schedule_requests(final_text, msg)
-                    final_text, file_paths = self._apply_file_requests(final_text, platform, route)
-                    footer = _format_footer(event) if route.show_footer else ""
-                    if footer:
-                        final_text = f"{final_text}\n\n{footer}" if final_text else footer
-                    if final_text:
-                        await platform.reply(msg.reply_ctx, final_text)
-                    if file_paths:
-                        await self._send_files(platform, msg, file_paths)
-                    self._maybe_mark_rate_limited_from_usage(route.agent_name, event)
+                    await deliver(msg.reply_ctx, f"Error: {error_text}")
                     return
+                # Each TEXT event is a whole assistant message (the text before or
+                # between tool calls), and none ends with a newline. Gluing them with
+                # "" put one message's last line (often a bilingual translation) and
+                # the next message's first line on a single mixed line, which then
+                # was quoted wrongly or not at all.
+                final_text = clean_reply("\n\n".join(text_parts) or event.content)
+                final_text = self._apply_schedule_requests(final_text, msg)
+                final_text, file_paths = self._apply_file_requests(final_text, platform, route)
+                footer = _format_footer(event) if route.show_footer else ""
+                if footer:
+                    final_text = f"{final_text}\n\n{footer}" if final_text else footer
+                if final_text:
+                    await deliver(msg.reply_ctx, final_text)
+                if file_paths:
+                    await self._send_files(platform, msg, file_paths)
+                self._maybe_mark_rate_limited_from_usage(route.agent_name, event)
+                return
+
+    async def _drain_unsolicited(
+        self, session: AgentSession, platform: Platform, msg: Message, route: ResolvedRoute
+    ) -> None:
+        """Deliver every turn already buffered on `session`. Caller holds the session lock."""
+
+        if not (session.alive() and session.has_buffered_output()):
+            return
+        # Post by channel id rather than through msg.reply_ctx: that may be a
+        # Discord slash-command interaction, whose followup token expires 15
+        # minutes after the command -- long before a background task might
+        # finish. Same channel either way, since session_key pins it.
+        try:
+            ctx = await platform.make_channel_ctx(msg.channel_id)
+            msg = dataclasses.replace(msg, reply_ctx=ctx)
+        except NotImplementedError:
+            pass
+        except Exception:
+            logger.exception("make_channel_ctx failed session_key=%s; using reply_ctx", msg.session_key)
+        while session.alive() and session.has_buffered_output():
+            logger.info("delivering unsolicited agent turn session_key=%s", msg.session_key)
+            await self._consume_turn(session, platform, msg, route, unsolicited=True)
+
+    def _ensure_output_watcher(self, session_key: str, session: AgentSession) -> None:
+        if not session.may_emit_unsolicited:
+            return
+        current = self._output_watchers.get(session_key)
+        if current is not None and current[0] is session and not current[1].done():
+            return
+        if current is not None:
+            current[1].cancel()
+        task = asyncio.create_task(self._watch_output(session_key, session))
+        self._output_watchers[session_key] = (session, task)
+
+    async def _watch_output(self, session_key: str, session: AgentSession) -> None:
+        """Post turns the agent starts on its own while no message is in flight.
+
+        Wakes whenever the session buffers output; output belonging to an
+        in-flight turn is read by that turn's own handler (which holds the
+        lock), so after taking the lock this only acts if something is still
+        buffered. Exits once the session dies or is replaced (daily reset,
+        /model), re-checking periodically in case a closed session's reader
+        stops without ever signalling.
+        """
+
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(session.wait_for_output(), timeout=300)
+                except asyncio.TimeoutError:
+                    pass
+                if not session.alive() or self.session_store.live(session_key) is not session:
+                    return
+                if not session.has_buffered_output():
+                    continue
+                lock = self._session_locks.setdefault(session_key, asyncio.Lock())
+                async with lock:
+                    if self.session_store.live(session_key) is not session:
+                        return
+                    target = self._last_inbound.get(session_key)
+                    if target is None:
+                        continue
+                    platform, msg, route = target
+                    try:
+                        await self._drain_unsolicited(session, platform, msg, route)
+                    except Exception:
+                        logger.exception(
+                            "error delivering unsolicited output session_key=%s", session_key
+                        )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            current = self._output_watchers.get(session_key)
+            if current is not None and current[0] is session:
+                del self._output_watchers[session_key]
 
     def _apply_schedule_requests(self, text: str, msg: Message) -> str:
         """Strip any schedule-task/list-scheduled-tasks/remove-schedule-task
@@ -595,6 +705,8 @@ class Engine:
         await self.clear_sessions(lambda _: True)
 
     async def shutdown(self) -> None:
+        for _, task in list(self._output_watchers.values()):
+            task.cancel()
         for timer in self._rate_limit_timers.values():
             await timer.stop()
         await self.session_store.close_all()

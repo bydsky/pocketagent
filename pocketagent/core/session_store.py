@@ -74,6 +74,11 @@ class SessionStore:
 
         return session_key in self._live or session_key in self._resume_ids
 
+    def live(self, session_key: str) -> AgentSession | None:
+        """The currently cached session for session_key, without creating one."""
+
+        return self._live.get(session_key)
+
     def set_resume_id(self, session_key: str, agent_session_id: str | None) -> None:
         if not agent_session_id:
             return

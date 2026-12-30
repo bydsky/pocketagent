@@ -200,6 +200,15 @@ it's unit-testable without spawning a real `claude` process (see
 auto-approved (no interactive allow/deny UI wired into chat yet); a `PERMISSION_REQUEST`
 event is still emitted so callers can observe it.
 
+stdout is *not* strictly one turn per `send()`: Claude Code starts turns on its own when a
+background subagent/Bash task finishes. The session sets `may_emit_unsolicited = True` and
+exposes `has_buffered_output()`/`wait_for_output()`; Engine runs one `_watch_output` task
+per live session that posts such turns (via `platform.send`, to the last inbound message's
+channel) as soon as they appear, and `_handle_locked` drains anything still buffered
+before sending a new prompt. Without both, a self-started turn's result got consumed as
+the reply to the *next* message, shifting every later reply back by one
+(`tests/test_unsolicited_output.py`).
+
 ### Codex agent backend (`agents/codex.py`)
 
 Unlike claude_code's persistent stdin/stdout process, `codex exec` is one-shot: each
